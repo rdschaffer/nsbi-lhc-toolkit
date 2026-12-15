@@ -26,6 +26,55 @@ def lagrange_weights(v, nodes):
         weights.append(w)
     return weights
 
+# ---------------------------------------------------------------------------
+# Train / inference splitting
+# ---------------------------------------------------------------------------
+
+
+def split_train_inference(df, train_fraction=0.5, n_train=None, seed=0):
+    """Deterministically partition ``df`` into disjoint (train, inference) sets.
+
+    Density ratios must be *trained* and the likelihood *evaluated* on
+    different events -- otherwise the fit inherits the classifier's overfitting.
+    Call this with **identical** ``train_fraction``/``n_train`` and ``seed`` in
+    the training notebooks (2a, 2b) and the fitting notebook (3): the shared
+    seed fixes the permutation, so the "train" half in one notebook and the
+    "inference" half in the other are guaranteed non-overlapping.
+
+    Parameters
+    ----------
+    df : pandas.DataFrame
+        Sample to split (e.g. background or signal).
+    train_fraction : float
+        Fraction of ``df`` assigned to the training subset. Ignored if
+        ``n_train`` is given.
+    n_train : int or None
+        Absolute number of events for the training subset. Takes priority over
+        ``train_fraction`` when not None.
+    seed : int
+        Seed for the permutation. Must match across notebooks.
+
+    Returns
+    -------
+    (train, inference) : tuple[pandas.DataFrame, pandas.DataFrame]
+        Disjoint subsets. If a ``weight`` column is present, each subset's
+        weights are rescaled so the subset still sums to the full expected
+        yield (the per-event weights represent an expected yield, which the
+        physical measurement expects regardless of how many MC events we use).
+    """
+    n = len(df)
+    k = int(n_train) if n_train is not None else int(round(train_fraction * n))
+    k = max(0, min(n, k))
+    perm = np.random.default_rng(seed).permutation(n)
+    train = df.iloc[np.sort(perm[:k])].reset_index(drop=True)
+    inference = df.iloc[np.sort(perm[k:])].reset_index(drop=True)
+    if "weight" in df.columns:
+        total = df["weight"].sum()
+        for sub in (train, inference):
+            s = sub["weight"].sum()
+            if s > 0:
+                sub["weight"] = sub["weight"] * (total / s)
+    return train, inference
 
 # ---------------------------------------------------------------------------
 # MLP Classifier

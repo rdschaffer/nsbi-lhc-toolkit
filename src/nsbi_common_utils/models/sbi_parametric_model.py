@@ -11,6 +11,7 @@ import jax.numpy as jnp
 from jax.tree_util import tree_map
 from functools import partial
 from typing import Dict, Union, Any, Optional
+from collections import defaultdict
 
 
 def validate_workspace(workspace: Dict[str, Any]) -> bool:
@@ -79,7 +80,7 @@ class sbi_parametric_model:
                  measurement_to_fit: str):
 
         self.workspace                                  = workspace
-        validate_workspace(workspace)
+        # validate_workspace(workspace)
         self.measurements_dict: list[Dict[str, Any]]    = workspace["measurements"]
         for measurement in self.measurements_dict:
             measurement_name = measurement.get("name")
@@ -93,11 +94,16 @@ class sbi_parametric_model:
         self.parameters_in_measurement, \
             self.initial_values_dict                    = self._get_parameters_to_fit()
         
+        # List of channels for binned, unbinned and parameter fits
         self.channels_binned                            = self._get_channel_list(type_of_fit="binned")
         self.channels_unbinned                          = self._get_channel_list(type_of_fit="unbinned")
-        self.all_channels                               = self.channels_binned + self.channels_unbinned
+        self.channels_param_unbinned                    = self._get_channel_list(type_of_fit="param_unbinned")
+        self.all_channels                               = self.channels_binned + self.channels_unbinned + self.channels_param_unbinned
 
-        self.all_samples                                = self._get_samples_list()
+        # List of all samples and density ratios 
+        self.all_samples                                = self._get_sample_list()
+        # List of density ratios for param_unbinned fit
+        self.all_ratios                                 = self._get_ratio_list()
         
         sorting_order                                   = {"normfactor": 0, "normplusshape": 1}
         self.list_parameters, \
@@ -114,8 +120,12 @@ class sbi_parametric_model:
 
         self.index_normparam_map                        = self._make_map_index_norm()
 
+        # Get expected arrays for the different fit types
         self.yield_array_dict                           = self._get_nominal_expected_arrays( type_of_fit = "binned" )
         self.unbinned_total_dict                        = self._get_nominal_expected_arrays( type_of_fit = "unbinned" )
+        self.param_unbinned_total_dict, \
+            self.weights_expected, \
+            self.ratios_expected                        = self._get_nominal_expected_arrays( type_of_fit = "param_unbinned" )
 
         observed_arrays                                 = self._get_observed_arrays()
         self.observed_hist                              = observed_arrays["data_observed"]
@@ -136,8 +146,11 @@ class sbi_parametric_model:
         self._finalize_to_device()
 
         # Stack per-process dicts into arrays for vectorized NLL
+        # Separating into two functions for two models: model for binned/unbinned and model_hist for param_unbinned
         self._build_stacked_data()
+        self._jit_nll_hist, self._jit_val_and_grad_hist = self._build_jit_functions_hist()
         self._jit_nll, self._jit_val_and_grad           = self._build_jit_functions()
+        # print(F"initialized sbi_parametric_model")
 
     def get_model_parameters(self):
         """
@@ -218,12 +231,16 @@ class sbi_parametric_model:
         list_channels = []
         channels: list[Dict[str, Any]] = self.workspace["channels"]
         for channel_dict in channels:
+
+            # jax.debug.print("get_channel_list:  type_of_fit {} ch type {} ch name {}", type_of_fit, channel_dict.get("type"), channel_dict.get("name"))
+
+
             if type_of_fit is not None:
                 if channel_dict.get("type") != type_of_fit: continue 
             list_channels.append(channel_dict.get("name"))
         return list_channels
     
-    def _get_samples_list(self):
+    def _get_sample_list(self):
         """Get the sample list from the first channel"""
         list_samples = []
         channels: list[Dict[str, Any]] = self.workspace["channels"]
@@ -233,6 +250,19 @@ class sbi_parametric_model:
                 list_samples.append(sample_dict.get("name"))
             break
         return list_samples
+    
+    def _get_ratio_list(self):
+        """Get the ratio list from the first sample of the first channel"""
+        list_ratios = []
+        channels: list[Dict[str, Any]] = self.workspace["channels"]
+        for channel_dict in channels:
+            samples: list[Dict[str, Any]] = channel_dict["samples"]
+            for sample_dict in samples:
+                ratios = sample_dict["ratios"]
+                for ratio in ratios.keys():
+                    list_ratios.append(ratio)
+                break
+        return list_ratios
     
     def _get_parameters(self, sorting_order):
         """Get a list of all parameters."""
@@ -312,6 +342,25 @@ class sbi_parametric_model:
         param_array = jnp.asarray(param_array)
         return self._jit_nll(param_array, self._model_data)
 
+    def model_hist(self, param_array: Union[np.array, jnp.array, list[float]]):
+        """
+        High-level API that returns the full negative log-likelihood for a parameter point.
+
+        Computes the combined NLL in all channels defined by the input workspace - unbinned SBI and binned Control and Signal regions. This callable is the function to be passed to :class:`~nsbi_common_utils.inference.inference` as ``model_nll``.
+
+        Parameters
+        ----------
+        param_array : array-like, shape (n_params,)
+            Parameter values in the order defined by :meth:`get_model_parameters`.
+
+        Returns
+        -------
+        nll : jnp.ndarray, scalar
+            The negative log-likelihood value (scalar).
+        """
+        param_array = jnp.asarray(param_array)
+        return self._jit_nll_hist(param_array, self._model_data)
+
     def model_grad(self, param_array: Union[np.array, jnp.array, list[float]]):
         """
         Return the gradient of the NLL with respect to all parameters.
@@ -330,18 +379,49 @@ class sbi_parametric_model:
         param_array = jnp.asarray(param_array)
         _, g = self._jit_val_and_grad(param_array, self._model_data)
         return np.asarray(g)
-    
+
+    def model_grad_hist(self, param_array: Union[np.array, jnp.array, list[float]]):
+        """
+        Return the gradient of the NLL with respect to all parameters.
+
+        Uses JAX reverse-mode autodiff (JIT-compiled). Suitable as the
+        ``grad`` argument to :class:`iminuit.Minuit`.
+
+        Parameters
+        ----------
+        param_array : array-like, shape (n_params,)
+
+        Returns
+        -------
+        grad : np.ndarray, shape (n_params,)
+        """
+        param_array = jnp.asarray(param_array)
+        _, g = self._jit_val_and_grad_hist(param_array, self._model_data)
+        return np.asarray(g)
+
     
     def _get_nominal_expected_arrays(self, type_of_fit:str):
         """
         Get an array of expected event yields or ratios
         """
-        data_expected   = {sample_name : np.array([]) for sample_name in self.all_samples}
+        data_expected  = {sample_name : np.array([]) for sample_name in self.all_samples}
+        
+        # jax.debug.print("get_nominal_expected_arrays type_of_fit {}", type_of_fit)
 
-        if type_of_fit == "binned":
+        weights_expected = {}
+        ratios_expected = {}
+        if type_of_fit   == "binned":
             channels_list       =   self.channels_binned
         elif type_of_fit == "unbinned": 
             channels_list       =   self.channels_unbinned 
+        elif type_of_fit == "param_unbinned": 
+            channels_list       =   self.channels_param_unbinned 
+            weights_expected = {sample_name: {} for sample_name in self.all_samples} 
+            ratios_expected = {sample_name: {} for sample_name in self.all_samples} 
+
+        # jax.debug.print("type_of_fit {} channels {} samples {} all_ratios {}", type_of_fit, channels_list, self.all_samples, self.all_ratios)
+        # jax.debug.print("ratios_expected {}", ratios_expected)
+
 
         for sample_name in self.all_samples:
 
@@ -349,11 +429,44 @@ class sbi_parametric_model:
 
                 channel_index           = self._index_of_region(channel_name = channel_name)
                 sample_index            = self._index_of_sample(channel_name = channel_name,
-                                                                    sample_name  = sample_name)
+                                                                sample_name  = sample_name)
                 sample_data             = np.array(self.workspace["channels"][channel_index]["samples"][sample_index]["data"])
 
                 data_expected[sample_name]  =   np.append(data_expected[sample_name], sample_data)
 
+                # jax.debug.print("get exp: type_of_fit {} all_ratios {} data_expected {}", type_of_fit, self.all_ratios, data_expected)
+
+
+                # Read in ratios for each samples in each channel - currenly only one channel should be "param_unbinned"
+                if type_of_fit == "param_unbinned": 
+                    for ratio_name in self.all_ratios:
+                        sample = self.workspace["channels"][channel_index]["samples"][sample_index]
+                        if "ratios" in sample and ratio_name in sample["ratios"]:  # Check that this sample has ratios and the specific one
+                            sample_ratio_path = sample["ratios"][ratio_name]
+                            sample_ratio_data = np.load(sample_ratio_path, allow_pickle=True)
+                            # We currently assume that only one channel is "param_unbinned" and save the ratios_expected per sample_name
+                            # Raise exception if not true
+                            if ratio_name in ratios_expected[sample_name]:
+                                raise ValueError(
+                                    f"Ratio '{ratio_name}' already found for sample '{sample_name}' current channel is '{channel_name}'"
+                                )
+                            ratios_expected[sample_name][ratio_name] = sample_ratio_data
+
+                            # print(f"ratios_expected sample {sample_name} ratio {ratio_name} \npath {sample_ratio_path} \ndata {sample_ratio_data}")
+                            # jax.debug.print("ratios_expected sample {} ratio {} \ndata", sample_name, ratio_name, sample_ratio_data)
+                            # ratios_expected[channel_name][sample_name][ratio_name] = sample_ratio_data
+
+                    # Get expected weights
+                    sample_weights_path = sample["weights"]
+                    sample_weights_data = np.load(sample_weights_path, allow_pickle=True)
+                    weights_expected[sample_name] = sample_weights_data
+
+
+        # return both data and ratios for param_unbinned
+        if type_of_fit == "param_unbinned": 
+            return data_expected, weights_expected, ratios_expected
+
+        # otherwise just return data
         return data_expected
 
     def _get_observed_arrays(self):
@@ -395,7 +508,7 @@ class sbi_parametric_model:
                     sample_ratio_path = ratios_dict[sample_name]
                     sample_ratio_data = np.load(sample_ratio_path, allow_pickle=True)
                     
-                    print(f"Loaded ratio data for sample '{sample_name}' in channel '{channel_name}': shape {sample_ratio_data.shape}")
+                    # print(f"Loaded ratio data for sample '{sample_name}' in channel '{channel_name}': shape {sample_ratio_data.shape}")
 
                     ratio_observed[sample_name].append(sample_ratio_data)
 
@@ -439,6 +552,11 @@ class sbi_parametric_model:
             base_array_for_size     = self.ratios_array_dict[self.all_samples[0]]
             base_tot_for_size       = self.unbinned_total_dict[self.all_samples[0]]
             channel_list            = self.channels_unbinned
+        elif type_of_fit == "param_unbinned": 
+            # TO DO:
+            # base_array_for_size     = self.ratios_array_dict[self.all_samples[0]]
+            # base_tot_for_size       = self.param_unbinned_total_dict[self.all_samples[0]]
+            channel_list            = self.channels_param_unbinned
 
         combined_var_up             = {sample_name: np.ones((len(self.list_syst_normplusshape), 
                                                              len(base_array_for_size))) for sample_name in self.all_samples}
@@ -450,6 +568,13 @@ class sbi_parametric_model:
                                                                  len(base_tot_for_size))) for sample_name in self.all_samples}
             combined_tot_dn             = {sample_name: np.ones((len(self.list_syst_normplusshape), 
                                                                  len(base_tot_for_size))) for sample_name in self.all_samples}
+
+        # TO DO:
+        # if type_of_fit == "param_unbinned":
+        #     combined_tot_up             = {sample_name: np.ones((len(self.list_syst_normplusshape), 
+        #                                                          len(base_tot_for_size))) for sample_name in self.all_samples}
+        #     combined_tot_dn             = {sample_name: np.ones((len(self.list_syst_normplusshape), 
+        #                                                          len(base_tot_for_size))) for sample_name in self.all_samples}
 
         for sample_name in self.all_samples:
 
@@ -510,6 +635,10 @@ class sbi_parametric_model:
         self.unbinned_total_dict        = tree_map(jnp.asarray, self.unbinned_total_dict)
         self.ratios_array_dict          = tree_map(jnp.asarray, self.ratios_array_dict)
 
+        self.param_unbinned_total_dict  = tree_map(jnp.asarray, self.param_unbinned_total_dict)
+        self.ratios_expected            = tree_map(jnp.asarray, self.ratios_expected)
+        self.weights_expected           = tree_map(jnp.asarray, self.weights_expected)
+
         self.combined_var_up_unbinned   = tree_map(jnp.asarray, self.combined_var_up_unbinned)
         self.combined_var_dn_unbinned   = tree_map(jnp.asarray, self.combined_var_dn_unbinned)
 
@@ -520,7 +649,12 @@ class sbi_parametric_model:
         self.combined_var_dn_binned     = tree_map(jnp.asarray, self.combined_var_dn_binned)
 
         self.weight_arrays_unbinned     = jnp.asarray(self.weight_arrays_unbinned)
+        # self.weight_arrays_dict         = tree_map(jnp.asarray, self.weight_arrays_dict)
+        
         self.observed_rate              = jnp.sum(self.weight_arrays_unbinned)
+        # self.observed_rate_dict         = tree_map(jnp.sum, self.weight_arrays_dict)
+
+
 
         
     def _build_stacked_data(self):
@@ -552,20 +686,196 @@ class sbi_parametric_model:
 
         # Bundle everything into a dict pytree passed as a *dynamic* argument to the JIT-compiled NLL so that arrays are traced as abstract inputs (no constant-folding / memory blow-up).
         self._model_data = {
-            'yield':            yield_stacked,
-            'unbinned_total':   unbinned_total_stacked,
-            'ratios':           ratios_stacked,
-            'var_up_binned':    var_up_binned_stacked,
-            'var_dn_binned':    var_dn_binned_stacked,
-            'var_up_unbinned':  var_up_unbinned_stacked,
-            'var_dn_unbinned':  var_dn_unbinned_stacked,
-            'tot_up_unbinned':  tot_up_unbinned_stacked,
-            'tot_dn_unbinned':  tot_dn_unbinned_stacked,
-            'norm_matrix':      jnp.array(norm_matrix),
-            'observed_hist':    self.observed_hist,
-            'observed_rate':    self.observed_rate,
-            'weights':          self.weight_arrays_unbinned,
+            'yield':                yield_stacked,
+            'unbinned_total':       unbinned_total_stacked,
+            'ratios':               ratios_stacked,
+            'var_up_binned':        var_up_binned_stacked,
+            'var_dn_binned':        var_dn_binned_stacked,
+            'var_up_unbinned':      var_up_unbinned_stacked,
+            'var_dn_unbinned':      var_dn_unbinned_stacked,
+            'tot_up_unbinned':      tot_up_unbinned_stacked,
+            'tot_dn_unbinned':      tot_dn_unbinned_stacked,
+            'norm_matrix':          jnp.array(norm_matrix),
+            'observed_hist':        self.observed_hist,
+            'observed_rate':        self.observed_rate,
+            'weights':              self.weight_arrays_unbinned,
         }
+
+    def _build_jit_functions_hist(self):
+        """
+        Create JIT-compiled NLL and value-and-grad functions for discriminant template.
+        """
+        num_unc  = self.num_unconstrained_param
+        has_syst = self.has_normplusshape
+
+        _batched_var = jax.vmap(_calculate_combined_var, in_axes=(None, 0, 0))
+
+        # def histogram_array(a, nbins=50, lo=None, hi=None, weights=None):
+        def histogram_array(a, nbins=5, lo=None, hi=None, weights=None):
+            a = jnp.asarray(a)
+            # default to data min/max when not provided
+            if lo is None:
+                lo = jnp.min(a)
+            if hi is None:
+                hi = jnp.max(a)
+            hi = jnp.where(hi > lo, hi, lo + 0.1)   # avoid zero-width range
+
+            # jax.debug.print("histogram_array nbins {}", nbins)
+
+
+            counts, edges = jnp.histogram(a, bins=nbins, range=(lo, hi), weights=weights)
+            return counts, edges
+
+        def histogram_array_oflow(a, lo, hi, nbins=50, weights=None):
+            a = jnp.asarray(a)
+            inner = jnp.linspace(lo, hi, nbins + 1)
+            inner = inner.at[-1].set(jnp.nextafter(hi, jnp.inf))   # tiny bump above hi
+            edges = jnp.concatenate([jnp.array([-jnp.inf]), inner, jnp.array([jnp.inf])])
+            counts, _ = jnp.histogram(a, bins=edges, weights=weights)
+            return counts, edges          # counts[0]=underflow, counts[-1]=overflow
+
+        # Build two discriminant histograms for signal and background
+        def DNN_binned_array(mu):
+
+            # Loop over Signal vs Ref and Background vs Ref
+            DNN         = {}
+            min = 1.
+            max = 0. 
+
+            # total number of expected signal and background
+            nu_s = self.param_unbinned_total_dict['signal']
+            nu_b = self.param_unbinned_total_dict['background']
+
+            # jax.debug.print("nu_s {} nu_b {}", nu_s, nu_b)
+
+            # RDS: not sure if more than one channel will have expected ratios. For the moment, we assume no for the moment
+            #      If more than one channel has samples with SvsR, BvsR, then one will need to append and concatenate
+            # for channel in self.channels_param_unbinned:
+            for sample in self.all_samples:
+
+                # RDS: can one generalize the use of "SvsR" and "BvsR"?
+                r_s  = self.ratios_expected[sample]["SvsR"]
+                r_b  = self.ratios_expected[sample]["BvsR"]
+                p_mu   = (1./ (mu * nu_s + nu_b)) * (mu * nu_s * r_s + nu_b * r_b)
+                p_mu_1 = (1./ (nu_s + nu_b)) * (nu_s * r_s + nu_b * r_b)
+                DNN[sample]    = p_mu / ( p_mu + p_mu_1 )
+                min = jnp.minimum(min, jnp.min(DNN[sample]))
+                max = jnp.maximum(max, jnp.max(DNN[sample]))
+
+                # jax.debug.print("sample {} \nr_s {} \nr_b {}", sample, r_s, r_b)
+                # # jax.debug.print("sample {} \np_mu {} \np_mu_1 {} \nmin/max {},{}", sample, p_mu, p_mu_1, min, max)
+                # jax.debug.print("sample {} \ndnn {} \nmin/max {},{}", sample, DNN[sample], min, max)
+
+            max = jnp.where(max > min + 0.000001, max, min + 0.000001)   # avoid zero-width range
+            # jax.debug.print("final min/max {},{}, diff {}", min, max, max-min)
+
+            # return histograms stacked
+            hist_signal, _     = histogram_array(DNN["signal"],     lo = min, hi = max, weights = self.weights_expected["signal"])
+            hist_background, _ = histogram_array(DNN["background"], lo = min, hi = max, weights = self.weights_expected["background"])
+
+            hist_stacked = jnp.stack([hist_signal, hist_background], axis=0)   # shape (2, nbins)
+
+            # jax.debug.print("\nhist sig {:.3e} bkg {:.3e} \nsums {}, {}", hists_sig, hists_bkg, jnp.sum(hists_sig), , jnp.sum(hists_bkg))
+
+
+            return hist_stacked
+
+        def _nll_pure(param_vec, data):
+            param_syst = param_vec[num_unc:]
+
+            # Vector of normalization parameters for this iteration of fit
+            norm_mods = jnp.prod(
+                jnp.where(data['norm_matrix'], param_vec[None, :], 1.0), axis=1
+            )
+
+            if has_syst:
+                # per bin systematics for binned - includes shape and normalization ??
+                hist_vars_binned = _batched_var(param_syst,
+                                           data['var_up_binned'],
+                                           data['var_dn_binned'])
+                # normalization systematics for unbinned
+                hist_vars_unbinned = _batched_var(param_syst,
+                                           data['tot_up_unbinned'],
+                                           data['tot_dn_unbinned'])
+                # shape systematics for unbinned
+                ratio_vars  = _batched_var(param_syst,
+                                           data['var_up_unbinned'],
+                                           data['var_dn_unbinned'])
+            else:
+                hist_vars_binned = jnp.ones_like(data['yield'])
+                hist_vars_unbinned = jnp.ones_like(data['unbinned_total'])
+                ratio_vars  = jnp.ones_like(data['ratios'])
+
+            # Vector of expected yields for each sample for binned fits, including systematics. Should be empty if unbinned. (?)
+            nu_binned  = jnp.sum(norm_mods[:, None] * data['yield'] * hist_vars_binned,
+                                 axis=0)
+            # should be zero if unbinned:
+            llr_binned = -2.0 * jnp.sum(
+                data['observed_hist'] * jnp.log(nu_binned) - nu_binned
+            )
+
+            # nu_unbinned            - expected number of events for each iteration
+            # data['unbinned_total'] - yield for each sample, e.g. signal and background
+            # hist_vars_unbinned     - ones scaled by systematics, if any, to included normalization systematics per sample
+            # nu_unbinned = jnp.sum(
+            #     norm_mods[:, None] * data['unbinned_total'] * hist_vars_unbinned,
+            #     axis=0
+            # )
+
+            # jax.debug.print("norm_mods {} data {}", norm_mods, data['unbinned_total'])
+            # jax.debug.print("nu_unbinned {} ", nu_unbinned)
+
+            # llr_rate = -2.0 * jnp.sum(
+            #     data['observed_rate'] * jnp.log(nu_unbinned) - nu_unbinned
+            # )
+
+            # jax.debug.print("llr_rate {} ", llr_rate)
+
+            # Build asimov 
+            mu = norm_mods[0]
+            hists_sig_bkg = DNN_binned_array(mu) # μ dependent histograms
+            n_asimov = jnp.sum(hists_sig_bkg, axis=0)             # asimov
+
+            # jax.debug.print("\nhist sig_bkg  {} \nsums {}", hists_sig_bkg, jnp.sum(hists_sig_bkg))
+            # jax.debug.print("mu {}, \nn_asimov  {}", mu, n_asimov)
+            # with np.printoptions(precision=3, formatter={'float': lambda v: f"{v:.3e}"}):
+            #     jax.debug.print("\nhist sig_bkg {}", hists_sig_bkg)
+            # jax.debug.print("sums {}", jnp.sum(hists_sig_bkg))
+
+            nu     = jnp.sum(norm_mods[:, None] * hists_sig_bkg, axis=0) # apply normalization factors for signal and background
+            nu_min = n_asimov                                            # as hist_sig + hist_bkg changes with rebinning, we save the minimum to renormalize the nll
+
+
+
+            # jax.debug.print("nu  {}", nu)
+
+
+            safe_nu     = jnp.where(nu > 0, nu, 1.0)
+            safe_nu_min = jnp.where(nu_min > 0, nu_min, 1.0)
+            term = n_asimov * jnp.log(safe_nu) - nu
+            term_min = n_asimov * jnp.log(safe_nu_min) - nu_min
+            # jax.debug.print("nu       {}", nu)
+            # jax.debug.print("safe_nu  {}", safe_nu)
+            # jax.debug.print("term     {}", term)
+            llr_s     =  -2.0 * jnp.sum(jnp.where(nu > 0, term, 0.0), axis=0)
+            llr_s_min =  -2.0 * jnp.sum(jnp.where(nu_min > 0, term_min, 0.0), axis=0)
+
+            # jax.debug.print("llr_s {} llr_s_min {} ", llr_s, llr_s_min)
+
+
+            llr_constraints = jnp.sum(param_syst ** 2)
+            llr_total       = llr_binned + llr_s + llr_constraints - llr_s_min
+
+            # jax.debug.print("mu {} llr tot {} ", mu, llr_total)
+            # jax.debug.print("mu {} llr tot {}, binned {} s  {} s_min  {} ",
+            #                 mu, llr_total, llr_binned, llr_s, llr_s_min)
+            return llr_total
+
+        jit_nll          = jax.jit(_nll_pure)
+        jit_val_and_grad = jax.jit(jax.value_and_grad(_nll_pure, argnums=0))
+
+        return jit_nll, jit_val_and_grad
+
 
     def _build_jit_functions(self):
         """
@@ -577,6 +887,8 @@ class sbi_parametric_model:
         _batched_var = jax.vmap(_calculate_combined_var, in_axes=(None, 0, 0))
 
         def _nll_pure(param_vec, data):
+
+            # systematic parameters
             param_syst = param_vec[num_unc:]
 
             norm_mods = jnp.prod(
