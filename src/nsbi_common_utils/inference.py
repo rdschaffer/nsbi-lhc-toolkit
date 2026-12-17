@@ -238,6 +238,15 @@ class inference:
 
         # Displays results of the global fit
         print(f'fit: \n {mg}')
+
+        # m.minos("mu")
+        # # for a parameter named "mu":
+        # me = m.merrors["mu"]
+        # print(f"lower {me.lower : 0.3f}, upper {me.upper : 0.3f}")    # lower < 0, upper > 0  (the ±1σ offsets)
+        # print(me.is_valid)           # did MINOS succeed?
+
+        # # best-fit value:
+        # print(m.values["mu"])
     
     def perform_profile_scan(self, 
                       parameter_name: str = '', 

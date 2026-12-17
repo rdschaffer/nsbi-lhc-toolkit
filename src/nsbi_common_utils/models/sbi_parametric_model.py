@@ -124,8 +124,26 @@ class sbi_parametric_model:
         self.yield_array_dict                           = self._get_nominal_expected_arrays( type_of_fit = "binned" )
         self.unbinned_total_dict                        = self._get_nominal_expected_arrays( type_of_fit = "unbinned" )
         self.param_unbinned_total_dict, \
-            self.weights_expected, \
-            self.ratios_expected                        = self._get_nominal_expected_arrays( type_of_fit = "param_unbinned" )
+            weights_expected, \
+            ratios_expected                             = self._get_nominal_expected_arrays( type_of_fit = "param_unbinned" )
+
+        # For param_unbinned, setup weight and ratio arrays for the fit
+        # --- fixed, mu-independent per-event data (load once) ---
+        if "signal" in weights_expected:                            # if not param_unbinned fit, weights_expected is empty
+            # signal population
+            self._w_sig   = jnp.asarray(weights_expected["signal"])            # (Ns,)
+            self._rs_sig  = jnp.asarray(ratios_expected['signal']["SvsR"])     # r_s on signal events
+            self._rb_sig  = jnp.asarray(ratios_expected['signal']["BvsR"])     # r_b on signal events
+            # background population
+            self._w_bkg   = jnp.asarray(weights_expected["background"])        # (Nb,)
+            self._rs_bkg  = jnp.asarray(ratios_expected['background']["SvsR"]) # r_s on background events
+            self._rb_bkg  = jnp.asarray(ratios_expected['background']["BvsR"]) # r_b on background events
+
+            # fit knobs - RDS: should come from workspace
+            self._mu_prime = 1.0        # Asimov truth (fixed during a scan); 0.0 for expected UL
+            self._nbins    = 160          # vary this to find the optimum
+            self._hist_temp = None      # soft-hist temperature; None -> auto (fraction of bin width)
+
 
         observed_arrays                                 = self._get_observed_arrays()
         self.observed_hist                              = observed_arrays["data_observed"]
@@ -408,6 +426,7 @@ class sbi_parametric_model:
         
         # jax.debug.print("get_nominal_expected_arrays type_of_fit {}", type_of_fit)
 
+        # expected weights and ratios will NOT be empty only for param_unbinned
         weights_expected = {}
         ratios_expected = {}
         if type_of_fit   == "binned":
@@ -416,12 +435,6 @@ class sbi_parametric_model:
             channels_list       =   self.channels_unbinned 
         elif type_of_fit == "param_unbinned": 
             channels_list       =   self.channels_param_unbinned 
-            weights_expected = {sample_name: {} for sample_name in self.all_samples} 
-            ratios_expected = {sample_name: {} for sample_name in self.all_samples} 
-
-        # jax.debug.print("type_of_fit {} channels {} samples {} all_ratios {}", type_of_fit, channels_list, self.all_samples, self.all_ratios)
-        # jax.debug.print("ratios_expected {}", ratios_expected)
-
 
         for sample_name in self.all_samples:
 
@@ -437,13 +450,17 @@ class sbi_parametric_model:
                 # jax.debug.print("get exp: type_of_fit {} all_ratios {} data_expected {}", type_of_fit, self.all_ratios, data_expected)
 
 
-                # Read in ratios for each samples in each channel - currenly only one channel should be "param_unbinned"
-                if type_of_fit == "param_unbinned": 
+                # Read in ratios for each samples in each channel - currenly only one channel should be "param_unbinned". 
+                # Only done for channels of type param_unbinned
+                if type_of_fit == "param_unbinned" and self.workspace["channels"][channel_index]["type"] == type_of_fit: 
                     for ratio_name in self.all_ratios:
                         sample = self.workspace["channels"][channel_index]["samples"][sample_index]
                         if "ratios" in sample and ratio_name in sample["ratios"]:  # Check that this sample has ratios and the specific one
                             sample_ratio_path = sample["ratios"][ratio_name]
                             sample_ratio_data = np.load(sample_ratio_path, allow_pickle=True)
+                            # Add in sample_name if not already there
+                            if sample_name not in ratios_expected:
+                                ratios_expected[sample_name] = {}
                             # We currently assume that only one channel is "param_unbinned" and save the ratios_expected per sample_name
                             # Raise exception if not true
                             if ratio_name in ratios_expected[sample_name]:
@@ -636,8 +653,8 @@ class sbi_parametric_model:
         self.ratios_array_dict          = tree_map(jnp.asarray, self.ratios_array_dict)
 
         self.param_unbinned_total_dict  = tree_map(jnp.asarray, self.param_unbinned_total_dict)
-        self.ratios_expected            = tree_map(jnp.asarray, self.ratios_expected)
-        self.weights_expected           = tree_map(jnp.asarray, self.weights_expected)
+        # self.ratios_expected            = tree_map(jnp.asarray, self.ratios_expected)
+        # self.weights_expected           = tree_map(jnp.asarray, self.weights_expected)
 
         self.combined_var_up_unbinned   = tree_map(jnp.asarray, self.combined_var_up_unbinned)
         self.combined_var_dn_unbinned   = tree_map(jnp.asarray, self.combined_var_dn_unbinned)
@@ -710,75 +727,230 @@ class sbi_parametric_model:
 
         _batched_var = jax.vmap(_calculate_combined_var, in_axes=(None, 0, 0))
 
-        # def histogram_array(a, nbins=50, lo=None, hi=None, weights=None):
-        def histogram_array(a, nbins=5, lo=None, hi=None, weights=None):
-            a = jnp.asarray(a)
-            # default to data min/max when not provided
-            if lo is None:
-                lo = jnp.min(a)
-            if hi is None:
-                hi = jnp.max(a)
-            hi = jnp.where(hi > lo, hi, lo + 0.1)   # avoid zero-width range
+        # # signal population
+        # w_sig   = self.weights_expected["signal"]            # (Ns,)
+        # rs_sig  = self.ratios_expected['signal']["SvsR"]     # r_s on signal events
+        # rb_sig  = self.ratios_expected['signal']["BvsR"]     # r_b on signal events
+        # # background population
+        # w_bkg   = self.weights_expected["background"]        # (Nb,)
+        # rs_bkg  = self.ratios_expected['background']["SvsR"] # r_s on background events
+        # rb_bkg  = self.ratios_expected['background']["BvsR"] # r_b on background events
 
-            # jax.debug.print("histogram_array nbins {}", nbins)
+        # # total number of expected signal and background
+        # nu_s = self.param_unbinned_total_dict['signal']
+        # nu_b = self.param_unbinned_total_dict['background']
+
+        # # mu prime is for the Asimov. 
+        # # Use μ′=0 for expected upper limits (and the ±1,2σ bands via the Asimov $\sigma_A$), μ′=1 for expected measurement intervals.
+        # mu_prime = 1.0
+
+        # # --- fixed, mu-independent per-event data (load once) ---
+        # # signal population
+        # self._w_sig   = jnp.asarray(weights_signal)                 # (Ns,)
+        # self._rs_sig  = jnp.asarray(ratio_sig_SigvsRef)             # r_s on signal events
+        # self._rb_sig  = jnp.asarray(ratio_sig_BkgvsRef)             # r_b on signal events
+        # # background population
+        # self._w_bkg   = jnp.asarray(weights_background)             # (Nb,)
+        # self._rs_bkg  = jnp.asarray(ratio_bkg_SigvsRef)            # r_s on background events
+        # self._rb_bkg  = jnp.asarray(ratio_bkg_BkgvsRef)            # r_b on background events
+
+        # # fit knobs
+        # self._mu_prime = 1.0        # Asimov truth (fixed during a scan); 0.0 for expected UL
+        # self._nbins    = 5          # vary this to find the optimum
+        # self._hist_temp = None      # soft-hist temperature; None -> auto (fraction of bin width)
 
 
-            counts, edges = jnp.histogram(a, bins=nbins, range=(lo, hi), weights=weights)
-            return counts, edges
+        # Soft (differentiable) histogram
+        # Each event is softly assigned to bins via differences of sigmoids at the edges. 
+        # The sum over bins of each event's soft weights is 1 (including under/overflow), so no weight is lost.
+        def soft_histogram(values, edges, weights, temp):
+            """
+            Differentiable histogram. values (M,), edges (nbins+1,), weights (M,).
+            Returns counts (nbins,). Under/overflow folded into first/last bin.
+            """
+            v = values[:, None]                      # (M, 1)
+            e = edges[None, :]                        # (1, nbins+1)
+            # cumulative soft assignment: sigmoid((v - edge)/temp) is ~1 if v > edge
+            cdf = jax.nn.sigmoid((v - e) / temp)      # (M, nbins+1), decreasing across edges
+            # soft membership of bin k = cdf at left edge - cdf at right edge
+            membership = cdf[:, :-1] - cdf[:, 1:]     # (M, nbins)
+            # fold overflow/underflow into end bins so total membership per event = 1
+            # (events below edges[0] -> bin 0; above edges[-1] -> bin -1)
+            under = 1.0 - cdf[:, 0]                    # mass below first edge
+            over  = cdf[:, -1]                         # mass above last edge
+            membership = membership.at[:, 0].add(under)
+            membership = membership.at[:, -1].add(over)
+            counts = jnp.sum(weights[:, None] * membership, axis=0)   # (nbins,)
+            return counts
 
-        def histogram_array_oflow(a, lo, hi, nbins=50, weights=None):
-            a = jnp.asarray(a)
-            inner = jnp.linspace(lo, hi, nbins + 1)
-            inner = inner.at[-1].set(jnp.nextafter(hi, jnp.inf))   # tiny bump above hi
-            edges = jnp.concatenate([jnp.array([-jnp.inf]), inner, jnp.array([jnp.inf])])
-            counts, _ = jnp.histogram(a, bins=edges, weights=weights)
-            return counts, edges          # counts[0]=underflow, counts[-1]=overflow
+        # Temperature: if temp is None, pick a fraction of the mean bin width so it's smooth but not over-blurred:
+        # Tuning note: smaller frac → sharper (closer to hard bins) but noisier gradients; larger → smoother but blurs the discriminant. 
+        # Start at 0.5 and scan it alongside nbins.
+        def auto_temp(edges, frac=0.5):
+            widths = jnp.diff(edges)
+            return frac * jnp.mean(widths)
 
-        # Build two discriminant histograms for signal and background
-        def DNN_binned_array(mu):
-
-            # Loop over Signal vs Ref and Background vs Ref
-            DNN         = {}
-            min = 1.
-            max = 0. 
-
-            # total number of expected signal and background
+        # μ-dependent discriminant and quantile edges       
+        def discriminant(mu, r_s, r_b):
             nu_s = self.param_unbinned_total_dict['signal']
             nu_b = self.param_unbinned_total_dict['background']
+            p_mu = (mu*nu_s*r_s + nu_b*r_b) / (mu*nu_s + nu_b)
+            p_1  = (   nu_s*r_s + nu_b*r_b) / (   nu_s + nu_b)
+            return p_mu / (p_mu + p_1)
 
-            # jax.debug.print("nu_s {} nu_b {}", nu_s, nu_b)
+        # (The argsort/interp make edges piecewise-smooth in μ; the soft contents keep the per-bin 
+        # counts differentiable, which is what MINOS needs.)
+        def weighted_quantile_edges(values, weights, nbins):
+            order = jnp.argsort(values)
+            v  = values[order]
+            cw = jnp.cumsum(weights[order])
+            cw = cw / cw[-1]                                  # normalized cumulative weight
+            qs = jnp.linspace(0.0, 1.0, nbins + 1)
+            edges = jnp.interp(qs, cw, v)                     # equal-signal edges
+            # strictly increasing + tiny top bump (earlier fix)
+            edges = edges.at[-1].set(jnp.nextafter(edges[-1], jnp.inf))
+            return edges
 
-            # RDS: not sure if more than one channel will have expected ratios. For the moment, we assume no for the moment
-            #      If more than one channel has samples with SvsR, BvsR, then one will need to append and concatenate
-            # for channel in self.channels_param_unbinned:
-            for sample in self.all_samples:
+        def weighted_quantile_edges(values, weights, nbins):
+            order = jnp.argsort(values)
+            v  = values[order]
+            cw = jnp.cumsum(weights[order]) 
+            cw = cw / cw[-1]
+            qs = jnp.linspace(0.0, 1.0, nbins + 1)
+            edges = jnp.interp(qs, cw, v)        # no nextafter needed with soft hist
+            # enforce strictly increasing edges (differentiable)
+            span = jnp.where(edges[-1] > edges[0], edges[-1] - edges[0], 1.0)
+            eps  = 1e-6 * span
+            edges = edges[0] + jnp.cumsum(jnp.maximum(jnp.diff(edges, prepend=edges[0]), eps))
+            return edges
 
-                # RDS: can one generalize the use of "SvsR" and "BvsR"?
-                r_s  = self.ratios_expected[sample]["SvsR"]
-                r_b  = self.ratios_expected[sample]["BvsR"]
-                p_mu   = (1./ (mu * nu_s + nu_b)) * (mu * nu_s * r_s + nu_b * r_b)
-                p_mu_1 = (1./ (nu_s + nu_b)) * (nu_s * r_s + nu_b * r_b)
-                DNN[sample]    = p_mu / ( p_mu + p_mu_1 )
-                min = jnp.minimum(min, jnp.min(DNN[sample]))
-                max = jnp.maximum(max, jnp.max(DNN[sample]))
+        def edges_at_mu(mu, nbins):
+            # quantile edges from the SIGNAL population's discriminant at this mu
+            D_sig = discriminant(mu, self._rs_sig, self._rb_sig)
+            return weighted_quantile_edges(D_sig, self._w_sig, nbins)
+            # D_sig = self.discriminant(mu, self._rs_sig, self._rb_sig)
+            # return self.weighted_quantile_edges(D_sig, self._w_sig, nbins)
 
-                # jax.debug.print("sample {} \nr_s {} \nr_b {}", sample, r_s, r_b)
-                # # jax.debug.print("sample {} \np_mu {} \np_mu_1 {} \nmin/max {},{}", sample, p_mu, p_mu_1, min, max)
-                # jax.debug.print("sample {} \ndnn {} \nmin/max {},{}", sample, DNN[sample], min, max)
-
-            max = jnp.where(max > min + 0.000001, max, min + 0.000001)   # avoid zero-width range
-            # jax.debug.print("final min/max {},{}, diff {}", min, max, max-min)
-
-            # return histograms stacked
-            hist_signal, _     = histogram_array(DNN["signal"],     lo = min, hi = max, weights = self.weights_expected["signal"])
-            hist_background, _ = histogram_array(DNN["background"], lo = min, hi = max, weights = self.weights_expected["background"])
-
-            hist_stacked = jnp.stack([hist_signal, hist_background], axis=0)   # shape (2, nbins)
-
-            # jax.debug.print("\nhist sig {:.3e} bkg {:.3e} \nsums {}, {}", hists_sig, hists_bkg, jnp.sum(hists_sig), , jnp.sum(hists_bkg))
+        # Templates on shared μ-edges (replaces DNN_binned_array)
+        def templates_at_mu(mu, edges, temp):
+            """Returns S_k, B_k: signal & background population histograms on the SAME mu-edges."""
+            D_sig = discriminant(mu, self._rs_sig, self._rb_sig)
+            D_bkg = discriminant(mu, self._rs_bkg, self._rb_bkg)
+            # D_sig = self.discriminant(mu, self._rs_sig, self._rb_sig)
+            # D_bkg = self.discriminant(mu, self._rs_bkg, self._rb_bkg)
+            S_k = soft_histogram(D_sig, edges, self._w_sig, temp)
+            B_k = soft_histogram(D_bkg, edges, self._w_bkg, temp)
+            return S_k, B_k
 
 
-            return hist_stacked
+
+
+
+
+        # # def histogram_array(a, nbins=50, lo=None, hi=None, weights=None):
+        # def histogram_array(a, nbins=5, lo=None, hi=None, weights=None):
+        #     a = jnp.asarray(a)
+        #     # default to data min/max when not provided
+        #     if lo is None:
+        #         lo = jnp.min(a)
+        #     if hi is None:
+        #         hi = jnp.max(a)
+        #     hi = jnp.where(hi > lo, hi, lo + 0.1)   # avoid zero-width range
+
+        #     # jax.debug.print("histogram_array nbins {}", nbins)
+
+        #     counts, edges = jnp.histogram(a, bins=nbins, range=(lo, hi), weights=weights)
+        #     return counts, edges
+
+        # def histogram_array_oflow(a, lo, hi, nbins=50, weights=None):
+        #     a = jnp.asarray(a)
+        #     inner = jnp.linspace(lo, hi, nbins + 1)
+        #     inner = inner.at[-1].set(jnp.nextafter(hi, jnp.inf))   # tiny bump above hi
+        #     edges = jnp.concatenate([jnp.array([-jnp.inf]), inner, jnp.array([jnp.inf])])
+        #     counts, _ = jnp.histogram(a, bins=edges, weights=weights)
+        #     return counts, edges          # counts[0]=underflow, counts[-1]=overflow
+
+
+
+        # def discriminant(mu, r_s, r_b):
+        #     # D_mu(x) = p_mu / (p_mu + p_1), the mu-dependent optimal observable
+        #     p_mu = (mu * nu_s * r_s + nu_b * r_b) / (mu * nu_s + nu_b)
+        #     p_1  = (     nu_s * r_s + nu_b * r_b) / (     nu_s + nu_b)
+        #     return p_mu / (p_mu + p_1)
+
+        # def templates_at_mu(mu, edges):
+        #     # evaluate the mu-dependent axis on each population's events
+        #     D_sig = discriminant(mu, rs_sig, rb_sig)   # signal events' position at this mu
+        #     D_bkg = discriminant(mu, rs_bkg, rb_bkg)   # background events' position at this mu
+
+        #     S_k, _ = histogram_array_oflow(D_sig, lo=edges[0], hi=edges[-1],
+        #                                 nbins=len(edges)-1, weights=w_sig)
+        #     B_k, _ = histogram_array_oflow(D_bkg, lo=edges[0], hi=edges[-1],
+        #                                 nbins=len(edges)-1, weights=w_bkg)
+        #     return S_k, B_k
+
+        # def weighted_quantile_edges(values, weights, nbins):
+        #     order = jnp.argsort(values)
+        #     v = values[order]
+        #     w = weights[order]
+        #     cw = jnp.cumsum(w)
+        #     cw = cw / cw[-1]                               # normalized cumulative weight in [0,1]
+        #     qs = jnp.linspace(0.0, 1.0, nbins + 1)
+        #     inner = jnp.interp(qs, cw, v)                  # edges at equal signal fractions
+        #     # ensure strictly increasing + tiny top bump (your earlier fix)
+        #     inner = inner.at[-1].set(jnp.nextafter(inner[-1], jnp.inf))
+        #     return inner
+
+        # def edges_at_mu(mu, nbins):
+        #     D_sig = discriminant(mu, rs_sig, rb_sig)       # axis at this mu, on signal events
+        #     return weighted_quantile_edges(D_sig, w_sig, nbins)
+
+            
+        # # Build two discriminant histograms for signal and background
+        # def DNN_binned_array(mu):
+
+        #     # Loop over Signal vs Ref and Background vs Ref
+        #     DNN         = {}
+        #     min = 1.
+        #     max = 0. 
+
+        #     # total number of expected signal and background
+        #     nu_s = self.param_unbinned_total_dict['signal']
+        #     nu_b = self.param_unbinned_total_dict['background']
+
+        #     # jax.debug.print("nu_s {} nu_b {}", nu_s, nu_b)
+
+        #     # RDS: not sure if more than one channel will have expected ratios. For the moment, we assume no for the moment
+        #     #      If more than one channel has samples with SvsR, BvsR, then one will need to append and concatenate
+        #     # for channel in self.channels_param_unbinned:
+        #     for sample in self.all_samples:
+
+        #         # RDS: can one generalize the use of "SvsR" and "BvsR"?
+        #         r_s  = self.ratios_expected[sample]["SvsR"]
+        #         r_b  = self.ratios_expected[sample]["BvsR"]
+        #         p_mu   = (1./ (mu * nu_s + nu_b)) * (mu * nu_s * r_s + nu_b * r_b)
+        #         p_mu_1 = (1./ (nu_s + nu_b)) * (nu_s * r_s + nu_b * r_b)
+        #         DNN[sample]    = p_mu / ( p_mu + p_mu_1 )
+        #         min = jnp.minimum(min, jnp.min(DNN[sample]))
+        #         max = jnp.maximum(max, jnp.max(DNN[sample]))
+
+        #         # jax.debug.print("sample {} \nr_s {} \nr_b {}", sample, r_s, r_b)
+        #         # # jax.debug.print("sample {} \np_mu {} \np_mu_1 {} \nmin/max {},{}", sample, p_mu, p_mu_1, min, max)
+        #         # jax.debug.print("sample {} \ndnn {} \nmin/max {},{}", sample, DNN[sample], min, max)
+
+        #     max = jnp.where(max > min + 0.000001, max, min + 0.000001)   # avoid zero-width range
+        #     # jax.debug.print("final min/max {},{}, diff {}", min, max, max-min)
+
+        #     # return histograms stacked
+        #     hist_signal, _     = histogram_array(DNN["signal"],     lo = min, hi = max, weights = self.weights_expected["signal"])
+        #     hist_background, _ = histogram_array(DNN["background"], lo = min, hi = max, weights = self.weights_expected["background"])
+
+        #     hist_stacked = jnp.stack([hist_signal, hist_background], axis=0)   # shape (2, nbins)
+
+        #     # jax.debug.print("\nhist sig {:.3e} bkg {:.3e} \nsums {}, {}", hists_sig, hists_bkg, jnp.sum(hists_sig), , jnp.sum(hists_bkg))
+
+
+        #     return hist_stacked
 
         def _nll_pure(param_vec, data):
             param_syst = param_vec[num_unc:]
@@ -814,57 +986,97 @@ class sbi_parametric_model:
                 data['observed_hist'] * jnp.log(nu_binned) - nu_binned
             )
 
-            # nu_unbinned            - expected number of events for each iteration
-            # data['unbinned_total'] - yield for each sample, e.g. signal and background
-            # hist_vars_unbinned     - ones scaled by systematics, if any, to included normalization systematics per sample
-            # nu_unbinned = jnp.sum(
-            #     norm_mods[:, None] * data['unbinned_total'] * hist_vars_unbinned,
-            #     axis=0
-            # )
 
-            # jax.debug.print("norm_mods {} data {}", norm_mods, data['unbinned_total'])
-            # jax.debug.print("nu_unbinned {} ", nu_unbinned)
 
-            # llr_rate = -2.0 * jnp.sum(
-            #     data['observed_rate'] * jnp.log(nu_unbinned) - nu_unbinned
-            # )
+            # The saturated-LLR block (inside _nll_pure) — μ′ fixed, no llr_s_min
 
-            # jax.debug.print("llr_rate {} ", llr_rate)
+            # ----- discriminant-template channel -----
+            mu     = norm_mods[0]                              # hypothesis (scan point)
+            nbins  = self._nbins
+            edges  = edges_at_mu(mu, nbins)              # mu-dependent axis
+            # edges  = self.edges_at_mu(mu, nbins)              # mu-dependent axis
+            temp   = self._hist_temp if self._hist_temp is not None else auto_temp(edges)
 
-            # Build asimov 
+            S_k, B_k = templates_at_mu(mu, edges, temp)
+            # S_k, B_k = self.templates_at_mu(mu, edges, temp)
+
+            # apply shape/normalization systematics to the BINNED templates if present
+            if has_syst:
+                # hist_vars_binned must be shaped (nbins,) for this channel; apply to nu
+                S_k = S_k * hist_vars_binned_sig   # if you have per-component binned systs
+                B_k = B_k * hist_vars_binned_bkg
+            # (adapt to however your _batched_var exposes binned variations)
+
+            nu_k = mu              * S_k + B_k                 # expected at hypothesis mu
+            n_k  = self._mu_prime  * S_k + B_k                 # FIXED Asimov at truth mu'=1
+
+            safe_nu = jnp.where(nu_k > 0, nu_k, 1.0)
+            safe_n  = jnp.where(n_k  > 0, n_k,  1.0)
+            term  = n_k * jnp.log(safe_n / safe_nu) - (n_k - nu_k)   # saturated, >=0, 0 at mu=mu'
+            llr_s = 2.0 * jnp.sum(jnp.where(nu_k > 0, term, 0.0))
+
+            llr_constraints = jnp.sum(param_syst ** 2)
+            llr_total       = llr_binned + llr_s + llr_constraints   # llr_s_min removed
+            return llr_total
+
+
+
+
+
+
+
+            # Fix the number of histogram bins
+            nbins = 10
             mu = norm_mods[0]
-            hists_sig_bkg = DNN_binned_array(mu) # μ dependent histograms
-            n_asimov = jnp.sum(hists_sig_bkg, axis=0)             # asimov
+            edges_mu = edges_at_mu(mu, nbins)
+            S_k, B_k         = templates_at_mu(mu,      edges_mu)   # hypothesis mu
+            nu_k   = mu * S_k + B_k                                 # expected
 
-            # jax.debug.print("\nhist sig_bkg  {} \nsums {}", hists_sig_bkg, jnp.sum(hists_sig_bkg))
-            # jax.debug.print("mu {}, \nn_asimov  {}", mu, n_asimov)
-            # with np.printoptions(precision=3, formatter={'float': lambda v: f"{v:.3e}"}):
-            #     jax.debug.print("\nhist sig_bkg {}", hists_sig_bkg)
-            # jax.debug.print("sums {}", jnp.sum(hists_sig_bkg))
+            # Asimov truth (e.g. mu_prime = 1 for expected sensitivity), re-binned on the SAME mu-edges:
+            S_k_p, B_k_p     = templates_at_mu(mu, edges_mu)        # same edges; events are the fixed dataset
+            n_k              = mu_prime * S_k_p + B_k_p             # observed Asimov at truth mu'
 
-            nu     = jnp.sum(norm_mods[:, None] * hists_sig_bkg, axis=0) # apply normalization factors for signal and background
-            nu_min = n_asimov                                            # as hist_sig + hist_bkg changes with rebinning, we save the minimum to renormalize the nll
+            safe_nu = jnp.where(nu_k > 0, nu_k, 1.0)
+            safe_n  = jnp.where(n_k  > 0, n_k,  1.0)
+            term  = n_k * jnp.log(safe_n / safe_nu) - (n_k - nu_k)
+            llr_s = 2.0 * jnp.sum(jnp.where(nu_k > 0, term, 0.0))   # >= 0, = 0 at mu = mu_prime
 
+            jax.debug.print("sum S_k = {} (expect ~1100)", jnp.sum(S_k))
+            jax.debug.print("sum B_k = {} (expect ~1e6)",  jnp.sum(B_k))
+            jax.debug.print("llr_s(mu=mu') = {:.3e} (expect ~0)", llr_s)   # at mu == mu_prime
 
+            # # Build asimov 
+            # mu = norm_mods[0]
+            # hists_sig_bkg = DNN_binned_array(mu) # μ dependent histograms
+            # n_asimov = jnp.sum(hists_sig_bkg, axis=0)             # asimov
 
-            # jax.debug.print("nu  {}", nu)
+            # # jax.debug.print("\nhist sig_bkg  {} \nsums {}", hists_sig_bkg, jnp.sum(hists_sig_bkg))
+            # # jax.debug.print("mu {}, \nn_asimov  {}", mu, n_asimov)
+            # # with np.printoptions(precision=3, formatter={'float': lambda v: f"{v:.3e}"}):
+            # #     jax.debug.print("\nhist sig_bkg {}", hists_sig_bkg)
+            # # jax.debug.print("sums {}", jnp.sum(hists_sig_bkg))
 
+            # nu     = jnp.sum(norm_mods[:, None] * hists_sig_bkg, axis=0) # apply normalization factors for signal and background
+            # nu_min = n_asimov                                            # as hist_sig + hist_bkg changes with rebinning, we save the minimum to renormalize the nll
 
-            safe_nu     = jnp.where(nu > 0, nu, 1.0)
-            safe_nu_min = jnp.where(nu_min > 0, nu_min, 1.0)
-            term = n_asimov * jnp.log(safe_nu) - nu
-            term_min = n_asimov * jnp.log(safe_nu_min) - nu_min
-            # jax.debug.print("nu       {}", nu)
-            # jax.debug.print("safe_nu  {}", safe_nu)
-            # jax.debug.print("term     {}", term)
-            llr_s     =  -2.0 * jnp.sum(jnp.where(nu > 0, term, 0.0), axis=0)
-            llr_s_min =  -2.0 * jnp.sum(jnp.where(nu_min > 0, term_min, 0.0), axis=0)
+            # # jax.debug.print("nu  {}", nu)
 
-            # jax.debug.print("llr_s {} llr_s_min {} ", llr_s, llr_s_min)
+            # safe_nu     = jnp.where(nu > 0, nu, 1.0)
+            # safe_nu_min = jnp.where(nu_min > 0, nu_min, 1.0)
+            # term = n_asimov * jnp.log(safe_nu) - nu
+            # term_min = n_asimov * jnp.log(safe_nu_min) - nu_min
+            # # jax.debug.print("nu       {}", nu)
+            # # jax.debug.print("safe_nu  {}", safe_nu)
+            # # jax.debug.print("term     {}", term)
+            # llr_s     =  -2.0 * jnp.sum(jnp.where(nu > 0, term, 0.0), axis=0)
+            # llr_s_min =  -2.0 * jnp.sum(jnp.where(nu_min > 0, term_min, 0.0), axis=0)
+
+            # # jax.debug.print("llr_s {} llr_s_min {} ", llr_s, llr_s_min)
 
 
             llr_constraints = jnp.sum(param_syst ** 2)
-            llr_total       = llr_binned + llr_s + llr_constraints - llr_s_min
+            llr_total       = llr_binned + llr_s + llr_constraints 
+            # llr_total       = llr_binned + llr_s + llr_constraints - llr_s_min
 
             # jax.debug.print("mu {} llr tot {} ", mu, llr_total)
             # jax.debug.print("mu {} llr tot {}, binned {} s  {} s_min  {} ",
